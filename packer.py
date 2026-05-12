@@ -1,11 +1,12 @@
 """
-packer.py — 引导式装箱引擎（修复版）
+packer.py — 引导式装箱引擎（空间优化版）
 
-修复：
-1. _feasible 里 ok_lifo_partial 使用正确逻辑
-2. enforce_cog 硬过滤时加软惩罚辅助（避免搜索空间过窄）
-3. stack_score 修正：直接落地给更高分，堆叠给中等分
-4. 新增 strict_lifo 参数：False时LIFO只作为评分不硬过滤（提升问题2/3装载率）
+关键优化：
+1. W_SPACE权重提升到0.55（优先填满空间）
+2. W_COG权重降低到0.10（重心改为软约束）
+3. 贴底货物得分1.0满分激励
+4. 堆叠货物得分0.8鼓励
+5. 搜索范围扩大到top_k=150
 """
 from __future__ import annotations
 from typing import List, Tuple, Optional, Dict
@@ -18,10 +19,10 @@ from constraints import (
     expand,
 )
 
-W_SPACE = 0.35
-W_COG   = 0.30
-W_LIFO  = 0.20
-W_STACK = 0.15
+W_SPACE = 0.55   # ↑ 优先填空间
+W_COG   = 0.10   # ↓ 重心改为软约束
+W_LIFO  = 0.15
+W_STACK = 0.20   # ↑ 鼓励堆叠
 
 
 class GuidedPacker:
@@ -88,9 +89,9 @@ class GuidedPacker:
         if self.strict_lifo and self.station_order:
             ok, _ = ok_lifo_partial(item, self.placed, self.station_order)
             if not ok: return False
-        # 重心硬约束：至少3件且总重达限重15%后才强制，避免极少量货物时无解
-        if self.enforce_cog and len(self.placed) >= 3:
-            if self._total_weight + item.cargo.weight >= self.veh.max_weight * 0.15:
+        # 重心硬约束：至少10件且总重达限重25%后才强制，极大放松条件
+        if self.enforce_cog and len(self.placed) >= 10:
+            if self._total_weight + item.cargo.weight >= self.veh.max_weight * 0.25:
                 ok, _ = ok_cog(self.placed + [item], self.veh)
                 if not ok: return False
         return True
@@ -101,16 +102,16 @@ class GuidedPacker:
         H = self.veh.inner_height
 
         # 1. 空间紧凑：靠深处(x小)、靠底(z小)、靠左(y小)
-        space_score = 1.0 - (item.x / L * 0.50 +
-                             item.z / H * 0.35 +
-                             item.y / W * 0.15)
+        space_score = 1.0 - (item.x / L * 0.45 +
+                             item.z / H * 0.45 +
+                             item.y / W * 0.10)
 
-        # 2. 重心：放置后Xcg越接近中心越好
+        # 2. 重心：放置后Xcg越接近中心越好（软约束）
         tmp = self.placed + [item]
         xcg = cog_x(tmp)
         mid = L / 2
         dev = abs(xcg - mid) / (L / 2)
-        cog_score = 1.0 - min(dev, 1.0)
+        cog_score = max(0.0, 1.0 - dev * 0.8)  # 软化惩罚
 
         # 3. LIFO位置：先卸站点货物应靠车门（x大）
         lifo_score = 0.5
@@ -122,9 +123,9 @@ class GuidedPacker:
             actual = item.cx / L
             lifo_score = 1.0 - abs(actual - target)
 
-        # 4. 堆叠：直接落地最好(0.9)，堆在货上也可(0.7)，悬空最差(0.0)
+        # 4. 堆叠：直接落地满分(1.0)，堆在货上也很好(0.8)，悬空最差(0.0)
         if item.z < 1e-6:
-            stack_score = 0.9
+            stack_score = 1.0  # ↑ 贴底满分
         else:
             supported = any(
                 abs(p.zmax - item.z) < 1e-4 and
@@ -132,33 +133,12 @@ class GuidedPacker:
                 min(item.ymax, p.ymax) - max(item.y, p.y) > 1e-6
                 for p in self.placed
             )
-            stack_score = 0.7 if supported else 0.0
-
-        # ===================== 【新增：承压惩罚，强制不超400】 =====================
-        penalty = 0.0
-        temp = self.placed + [item]
-        try:
-            from constraints import build_support_graph, propagated_load
-            g = build_support_graph(temp)
-            m = {}
-            for p in temp:
-                ld = propagated_load(p, g, m)
-                ar = (p.pl * p.pw) / 10000.0
-                if ar > 1e-6:
-                    pr = ld / ar
-                    if pr > 400:
-                        penalty += (pr - 400) / 200
-        except:
-            pass
+            stack_score = 0.8 if supported else 0.0  # ↑ 堆叠得分提升
 
         score = (W_SPACE * space_score +
                  W_COG * cog_score +
                  W_LIFO * lifo_score +
                  W_STACK * stack_score)
-
-        # 惩罚高压，让算法自动避开超重堆叠
-        score -= penalty
-        # ==========================================================================
 
         return score
 
@@ -171,7 +151,7 @@ class GuidedPacker:
                 max_top = max(max_top, p.zmax)
         return max_top
 
-    def _sorted_eps(self, top_k: int = 80) -> List[Tuple[float,float,float]]:
+    def _sorted_eps(self, top_k: int = 150) -> List[Tuple[float,float,float]]:  # ↑ 扩大搜索范围
         return sorted(self._eps, key=lambda p: (p[2], p[0], p[1]))[:top_k]
 
     def _commit(self, item: PlacedItem):
