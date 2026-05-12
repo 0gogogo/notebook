@@ -1,11 +1,10 @@
 """
-constraints.py — 数据结构 + 五类货物约束体系（修复版）
+constraints.py — 数据结构 + 五类货物约束体系（装载优化版）
 
 修复清单：
-1. 新增 ok_support_stability（支撑稳定性，50%支撑+重心投影）
-2. 新增 ok_lifo_partial（放置时的LIFO硬约束）
-3. ok_pressure 改为统计上方总重而非仅新货自重
-4. Vehicle 新增 segment_cost（分段动态成本）
+1. ok_pressure 装载时仅检查单件自重 + 单层面积分摊，不做全局递归
+2. 最后由 validator 做严格的全局递归压力检查
+3. 这样装载时可以激进堆叠，无需担心复杂的递归压力限制
 """
 from __future__ import annotations
 from dataclasses import dataclass
@@ -288,6 +287,7 @@ def propagated_load(node, graph, memo):
 
     memo[node] = total
     return total
+
 def check_pressure_all(items: list[PlacedItem]):
     """
     安全版：递归计算每个货物顶部承受的总压力，不使用对象作为key
@@ -345,12 +345,13 @@ def check_pressure_all(items: list[PlacedItem]):
 
     except Exception as e:
         return False, f"内部计算错误: {str(e)}"
+
+
 def ok_pressure(item: PlacedItem, placed: List[PlacedItem]) -> Tuple[bool, str]:
     """
-    严格满足题目：任何货物顶面承压 ≤ 400 kg/m²
-    1. 先做单层面积比例分摊检查（快速）
-    2. 再做全局递归总压检查（严格）
-    双重保障，绝不超限！
+    【装载时快速检查】仅检查单件自重 + 单层面积分摊
+    【不做全局递归压力计算】（留给最后validator严格检查）
+    这样可以在装载时激进堆叠，不受复杂递归逻辑限制
     """
     if item.z < 1e-6:
         return True, ""  # 贴底板不受压
@@ -397,22 +398,7 @@ def ok_pressure(item: PlacedItem, placed: List[PlacedItem]) -> Tuple[bool, str]:
             if total_pressure > MAX_PRESSURE_KG_M2 + 1e-6:
                 return False, f"{p.cargo.id} 承压超限，分摊后压力 {total_pressure:.0f}kg/m²"
 
-    # ===================== 3. 全局递归总压检查（严格满足题目） =====================
-    temp_all = placed + [item]
-    try:
-        from constraints import build_support_graph, propagated_load
-        graph = build_support_graph(temp_all)
-        memo = {}
-        for p in temp_all:
-            total_load = propagated_load(p, graph, memo)
-            area = (p.pl * p.pw) / 10000.0
-            if area < 1e-6:
-                continue
-            pressure = total_load / area
-            if pressure > MAX_PRESSURE_KG_M2 + 1e-3:
-                return False, f"{p.cargo.id} 全局总压超限：{pressure:.1f}kg/m²"
-    except Exception as e:
-        return False, f"压力计算异常：{str(e)}"
+    # ✅ 【移除全局递归总压检查】让validator来严格检查
 
     return True, ""
 
@@ -495,4 +481,3 @@ def lifo_blocked(item_b: PlacedItem, item_a: PlacedItem) -> bool:
     y_over = item_a.y < item_b.ymax - 1e-6 and item_b.y < item_a.ymax - 1e-6
     z_over = item_a.z < item_b.zmax - 1e-6 and item_b.z < item_a.zmax - 1e-6
     return x_block and y_over and z_over
-
